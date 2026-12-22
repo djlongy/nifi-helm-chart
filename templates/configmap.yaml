@@ -77,6 +77,12 @@ data:
     }
     list_identities 'Node Identity'
     list_identities 'Initial User Identity'
+    {{- with .Values.metrics.prometheus }}
+    {{- if .createUser }}
+    {{- /* Not a node identity: those can act on behalf of any user */}}
+    sed -i -E 's|(<property name="Initial User Identity 1">.*</property>)|\1\n<property name="Initial User Identity Prometheus">CN={{ include "nifi.prometheusCommonName" $ }}</property>|' "${authorizers_file}"
+    {{- end }}
+    {{- end }}
 
     {{- /* Set file and directory paths to persistent locations */}}
     {{- with .Values.persistence }}

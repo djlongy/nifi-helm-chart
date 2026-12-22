@@ -16,3 +16,15 @@ extraPorts:
     containerPort: 9443
     ingress:
       path: /listen
+
+metrics:
+  prometheus:
+    interval: 15s
+    scrapeTimeout: 10s
+    labels:
+      release: monitoring
+    podMonitor:
+      enabled: true
+    ingressMonitor:
+      enabled: true
+    createUser: true

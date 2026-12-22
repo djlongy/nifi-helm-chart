@@ -61,6 +61,46 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
 {{/*
+Returns "true" when Prometheus authenticates with its client certificate
+*/}}
+{{- define "nifi.prometheusClientCertificateUsed" -}}
+{{- with .Values.metrics.prometheus }}
+{{- if or .podMonitor.enabled (and .ingressMonitor.enabled $.Values.metrics.ingress.requireClientCertificate) }}true{{ end }}
+{{- end }}
+{{- end }}
+
+{{- define "nifi.prometheusClientSecretName" -}}
+{{- .Values.metrics.prometheus.clientCertificate.secretName | default (printf "%s-prometheus-client" (include "nifi.fullname" .)) }}
+{{- end }}
+
+{{- define "nifi.prometheusCommonName" -}}
+{{- .Values.metrics.prometheus.clientCertificate.commonName | default (printf "%s-prometheus.%s" (include "nifi.fullname" .) .Release.Namespace) }}
+{{- end }}
+
+{{/*
+Returns "true" when the metrics Ingress needs its own Services. ingress-nginx pools connections by address, so scrapes
+sometimes fail with a 401 if metrics share the pod's IP with the UI. Proxying them to a cluster IP avoids that.
+*/}}
+{{- define "nifi.metricsServicesEnabled" -}}
+{{- with .Values.metrics.prometheus }}
+{{- if and .ingressMonitor.enabled $.Values.metrics.enabled (include "nifi.ingressEnabledFor" (list $ "nginx")) }}true{{ end }}
+{{- end }}
+{{- end }}
+
+{{/*
+Client certificate and key of a PodMonitor `tlsConfig`
+*/}}
+{{- define "nifi.prometheusClientTLS" -}}
+cert:
+  secret:
+    name: {{ include "nifi.prometheusClientSecretName" . }}
+    key: tls.crt
+keySecret:
+  name: {{ include "nifi.prometheusClientSecretName" . }}
+  key: tls.key
+{{- end }}
+
+{{/*
 Ingress controller that exposes NiFi outside the cluster
 */}}
 {{- define "nifi.ingressController" -}}

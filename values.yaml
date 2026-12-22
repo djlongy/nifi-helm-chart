@@ -150,6 +150,38 @@ metrics:
     # Requires `view the user interface` permission to be granted to the cluster user, e.g. `CN=test-nifi.nifi`
     subDomain: metrics
     requireClientCertificate: false
+  # Scrape every node with the Prometheus Operator. The two monitors are independent. See the README to choose one.
+  prometheus:
+    interval: 30s
+    scrapeTimeout: 20s
+    # Labels to add to the PodMonitors, to match the `podMonitorSelector` of your Prometheus
+    labels: { }
+    #  release: kube-prometheus-stack
+    # Scrape each pod directly, using its cluster DNS name and the client certificate below
+    podMonitor:
+      enabled: false
+    # Scrape each node through `metrics.<ingress hostname>/<pod name>`. Requires `metrics.enabled`.
+    ingressMonitor:
+      enabled: false
+      # CA that issued the certificate served for the metrics host name, as a `secret` or `configMap` key in the release
+      # namespace. Defaults to the `ca.crt` of the chart's `<release>-tls` secret.
+      ca: { }
+      #  configMap:
+      #    name: ingress-ca
+      #    key: ca.crt
+    # Identifies Prometheus to NiFi (`podMonitor`), or to the ingress controller (`ingressMonitor`, only if
+    # `metrics.ingress.requireClientCertificate` is set). NiFi returns no metrics until you grant this identity access.
+    clientCertificate:
+      # Issue the certificate with `global.tls.certificate.issuerRef`. Set to `false` to provide the secret yourself,
+      # with the keys `ca.crt`, `tls.crt` and `tls.key`.
+      create: true
+      secretName: "" # Defaults to `<release>-prometheus-client`
+      commonName: "" # Defaults to `<release>-prometheus.<namespace>`
+      duration: 8760h # 365 days
+      renewBefore: 168h # 7 days
+    # Add the certificate's identity to NiFi's users, without any permissions. Only applies the first time a cluster
+    # starts, as NiFi ignores initial users once it has a users file.
+    createUser: false
 
 # Optionally deploy a filebeat sidecar to ship NiFi logs to a receiver
 filebeat:

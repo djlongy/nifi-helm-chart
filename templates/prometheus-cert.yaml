@@ -1,0 +1,20 @@
+{{- with .Values.metrics.prometheus }}
+{{- if and .clientCertificate.create (include "nifi.prometheusClientCertificateUsed" $) }}
+{{- /* Identifies Prometheus. It has its own key and identity, as the chart's other certificates can act on behalf of NiFi users. */}}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "nifi.fullname" $ }}-prometheus
+  labels:
+    {{- include "nifi.labels" $ | nindent 4 }}
+spec:
+  secretName: {{ include "nifi.prometheusClientSecretName" $ }}
+  commonName: {{ include "nifi.prometheusCommonName" $ }}
+  usages:
+    - client auth
+  duration: {{ .clientCertificate.duration }}
+  renewBefore: {{ .clientCertificate.renewBefore }}
+  issuerRef:
+    {{- toYaml $.Values.global.tls.certificate.issuerRef | nindent 4 }}
+{{- end }}
+{{- end }}

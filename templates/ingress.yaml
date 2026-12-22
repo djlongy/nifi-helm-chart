@@ -27,6 +27,9 @@ metadata:
   annotations:
     nginx.ingress.kubernetes.io/backend-protocol: HTTPS
     nginx.ingress.kubernetes.io/rewrite-target: /nifi-api/flow/metrics/prometheus
+    {{- if include "nifi.metricsServicesEnabled" . }}
+    nginx.ingress.kubernetes.io/service-upstream: "true"
+    {{- end }}
     {{- if .Values.metrics.ingress.requireClientCertificate }}
     nginx.ingress.kubernetes.io/auth-tls-secret: {{ .Release.Namespace }}/{{ include "nifi.fullname" . }}-tls
     nginx.ingress.kubernetes.io/auth-tls-pass-certificate-to-upstream: "true"
@@ -49,7 +52,7 @@ spec:
             pathType: Exact
             backend:
               service:
-                name: {{ include "nifi.fullname" $ }}-{{ $i }}
+                name: {{ include "nifi.fullname" $ }}-{{ $i }}{{ if include "nifi.metricsServicesEnabled" $ }}-metrics{{ end }}
                 port:
                   name: https
         {{- end }}

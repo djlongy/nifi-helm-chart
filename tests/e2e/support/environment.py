@@ -9,6 +9,7 @@ from pathlib import Path
 
 from . import net
 from .nifi import NiFi
+from .prometheus import Prometheus
 from .shell import (CLUSTER_NAME, CONTEXT, PortForward, apply, apply_file, ensure_namespace, helm, helm_install,
                     kubectl, kubectl_json, require_tools, run, wait_for)
 
@@ -28,6 +29,7 @@ VERSIONS = {
     "ingress-nginx": "4.15.1",
     "traefik": "42.4.0",
     "envoy-gateway": "1.10.0",
+    "kube-prometheus-stack": "96.9.1",
 }
 
 PASSWORD = "nifi-e2e-password"  # LDAP admin, keystore and sensitive properties key (min. 12 characters)
@@ -46,6 +48,8 @@ def node_dn(fullname, namespace, index):
 
 
 TARGET_NODE_DNS = [node_dn(TARGET_FULLNAME, TARGET_NAMESPACE, i) for i in range(TARGET_NODES)]
+PROMETHEUS_NAMESPACE, PROMETHEUS_NAME = "monitoring", "monitoring-kube-prometheus-prometheus"
+PROMETHEUS_DN = f"CN={TARGET_FULLNAME}-prometheus.{TARGET_NAMESPACE}"
 TARGET_INGRESS_DN = f"CN={TARGET_FULLNAME}.{TARGET_NAMESPACE}"
 CLIENT_NODE_DN = node_dn(CLIENT_FULLNAME, CLIENT_NAMESPACE, 0)
 NODE_S2S_HOSTS = [f"{TARGET_FULLNAME}-{i}.{S2S_HOST}" for i in range(TARGET_NODES)]
@@ -74,7 +78,8 @@ def install_infrastructure():
     helm("repo", "add", "jetstack", "https://charts.jetstack.io", "--force-update")
     helm("repo", "add", "traefik", "https://traefik.github.io/charts", "--force-update")
     helm("repo", "add", "ingress-nginx", "https://kubernetes.github.io/ingress-nginx", "--force-update")
-    helm("repo", "update", "jetstack", "traefik", "ingress-nginx")
+    helm("repo", "add", "prometheus-community", "https://prometheus-community.github.io/helm-charts", "--force-update")
+    helm("repo", "update", "jetstack", "traefik", "ingress-nginx", "prometheus-community")
 
     helm_install("cert-manager", "jetstack/cert-manager", "cert-manager", version=VERSIONS["cert-manager"],
                  set_values={"crds.enabled": "true"})
@@ -83,6 +88,9 @@ def install_infrastructure():
     apply_file(MANIFESTS / "ca-issuer.yaml")
     wait_for("the e2e CA issuer to be ready", lambda: kubectl(
         "wait", "clusterissuer/nifi-e2e-ca", "--for=condition=Ready", "--timeout=10s"), timeout=180)
+
+    helm_install("monitoring", "prometheus-community/kube-prometheus-stack", PROMETHEUS_NAMESPACE,
+                 version=VERSIONS["kube-prometheus-stack"], values=[VALUES / "prometheus.yaml"])
 
     apply_file(MANIFESTS / "ldap.yaml")
     kubectl("-n", "ldap", "rollout", "status", "deployment/ldap", "--timeout=300s", timeout=330)
@@ -130,16 +138,22 @@ def controller_services(controller):
     return services
 
 
-def route_cluster_dns(namespace, service):
+def route_cluster_dns(services):
     """Resolve *.nifi.test inside the cluster to the ingress controller, so pods reach NiFi the way external clients do."""
-    cluster_ip = kubectl_json("-n", namespace, "get", "service", service)["spec"]["clusterIP"]
+    def cluster_ip(group):
+        namespace, service = services.get(group, services["default"])
+        return kubectl_json("-n", namespace, "get", "service", service)["spec"]["clusterIP"]
+
     config = kubectl_json("-n", "kube-system", "get", "configmap", "coredns")
     corefile = re.sub(r"\n\s*# nifi-e2e begin.*?# nifi-e2e end", "", config["data"]["Corefile"], flags=re.S)
     block = f"""
     # nifi-e2e begin
+    template IN A {METRICS_HOST} {{
+        answer "{{{{ .Name }}}} 30 IN A {cluster_ip("metrics")}"
+    }}
     template IN A {DOMAIN} {{
         match "^(.+\\.)?nifi\\.test\\.$"
-        answer "{{{{ .Name }}}} 30 IN A {cluster_ip}"
+        answer "{{{{ .Name }}}} 30 IN A {cluster_ip("default")}"
     }}
     template IN AAAA {DOMAIN} {{
         rcode NOERROR
@@ -150,6 +164,10 @@ def route_cluster_dns(namespace, service):
     kubectl("-n", "kube-system", "patch", "configmap", "coredns", "--type", "merge", "-p", patch)
     kubectl("-n", "kube-system", "rollout", "restart", "deployment/coredns")
     kubectl("-n", "kube-system", "rollout", "status", "deployment/coredns", "--timeout=120s", timeout=150)
+    # Prometheus keeps its connections open, so it would carry on using the previous controller
+    kubectl("-n", PROMETHEUS_NAMESPACE, "delete", "pod", f"prometheus-{PROMETHEUS_NAME}-0")
+    kubectl("-n", PROMETHEUS_NAMESPACE, "rollout", "status", f"statefulset/prometheus-{PROMETHEUS_NAME}",
+            "--timeout=120s", timeout=150)
 
 
 # --- NiFi releases -------------------------------------------------------------------------------------------------
@@ -203,6 +221,7 @@ class Environment:
     cafile: str
     target: NiFi
     client: NiFi
+    prometheus: Prometheus
     port_forwards: list = field(default_factory=list)
 
     @property
@@ -224,7 +243,7 @@ def start(controller, workdir: Path):
 
     # After the release: Gateways only become programmed once the chart's ReferenceGrant allows their certificate refs
     services = controller_services(controller)
-    route_cluster_dns(*services["default"])
+    route_cluster_dns(services)
     wait_for_release(TARGET_NAMESPACE, TARGET_FULLNAME)
     wait_for_release(CLIENT_NAMESPACE, CLIENT_FULLNAME)
 
@@ -245,10 +264,13 @@ def start(controller, workdir: Path):
     port_forwards.append(client_forward)
     net.route(client_host, 8443, client_forward)
 
+    prometheus = Prometheus(PROMETHEUS_NAMESPACE, PROMETHEUS_NAME)
+    port_forwards.append(prometheus.port_forward)
+
     cafile = ca_file(workdir)
     target = NiFi(f"https://{HOST}", cafile, "admin", PASSWORD)
     client = NiFi(f"https://{client_host}:8443", cafile, "admin", PASSWORD)
-    environment = Environment(controller, cafile, target, client, port_forwards)
+    environment = Environment(controller, cafile, target, client, prometheus, port_forwards)
 
     try:
         wait_for(f"login to NiFi via {controller}", target.login, timeout=600, interval=10)
@@ -276,6 +298,8 @@ def _grant_permissions(target, client):
         target.grant("write", "/controller", dn)
     # Metrics are requested with the chart's certificate, as the ingress identity
     target.grant("read", "/flow", TARGET_INGRESS_DN)
+    # Direct scrapes use the Prometheus client certificate
+    target.grant("read", "/flow", PROMETHEUS_DN)
     # Site-to-site clients: the client node directly (pass-through), or proxied by the ingress identity (nginx)
     for identity in (CLIENT_NODE_DN, TARGET_INGRESS_DN):
         target.grant("read", "/site-to-site", identity)
