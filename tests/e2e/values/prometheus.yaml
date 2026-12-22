@@ -1,0 +1,16 @@
+# Only the Prometheus Operator and Prometheus. It selects PodMonitors labelled `release: monitoring`.
+alertmanager:
+  enabled: false
+grafana:
+  enabled: false
+kubeStateMetrics:
+  enabled: false
+nodeExporter:
+  enabled: false
+defaultRules:
+  create: false
+prometheusOperator:
+  admissionWebhooks:
+    enabled: false
+  tls:
+    enabled: false

@@ -7,6 +7,7 @@ These tests deploy a real NiFi cluster with the chart, in a local [kind](https:/
 | `test_cluster.py` | Both nodes join the cluster. The UI loads and LDAP login works through the controller, and the session keeps working across requests. |
 | `test_certificates.py` | Every external host name serves a certificate that chains to the cluster CA and matches the name. With TLS passthrough, each node's site-to-site host name reaches that node. |
 | `test_metrics.py` | Each node's Prometheus metrics are served at `metrics.<host>/<pod>`. |
+| `test_prometheus.py` | Prometheus scrapes every node, both directly and through the controller, with certificate and host name verification. The client certificate gives no access until its identity is granted it, and Prometheus picks up its renewal. A new node is scraped without changing the release (slow). |
 | `test_extra_ports.py` | An `extraPorts` Ingress path reaches a `ListenHTTP` processor. |
 | `test_site_to_site.py` | A second NiFi release sends data over HTTP site-to-site via `https://s2s.<host>`, and it arrives on every node. |
 | `test_offload.py` (slow) | Deleting a pod offloads its queued FlowFiles to the other node, and none are lost. |
@@ -48,7 +49,7 @@ pytest -m "not slow"            # Skip the tests that restart NiFi nodes
 pytest -k site_to_site          # One test module
 ```
 
-The first run creates a kind cluster named `nifi-e2e`. It installs cert-manager, the cert-manager CSI driver, a test CA, an LDAP server and the controllers. Then it installs two NiFi releases from your working copy of the chart:
+The first run creates a kind cluster named `nifi-e2e`. It installs cert-manager, the cert-manager CSI driver, a test CA, an LDAP server, the Prometheus Operator with a Prometheus instance, and the controllers. Then it installs two NiFi releases from your working copy of the chart:
 
 - `nifi` (namespace `nifi`): the 2-node cluster under test, at `nifi.test`
 - `client` (namespace `nifi-client`): a single node that sends site-to-site data to it
@@ -69,7 +70,7 @@ The tests only ever use the `kind-nifi-e2e` kube context. They don't touch your 
 
 - **Host names:** `*.nifi.test` resolves to the ingress controller inside the cluster, through a CoreDNS `template` rule that the setup adds. From your machine, the tests connect through `kubectl port-forward` but keep the real host name, so SNI, the `Host` header and certificate checks behave as they would over DNS.
 - **Credentials:** NiFi logins use LDAP user `admin` with password `nifi-e2e-password`. The same value is used for the keystore password and the sensitive properties key.
-- **Permissions:** the setup grants the policies a real deployment would need. That includes each node's controller access (used by the pre-stop hook), the ingress identity's metrics access, and site-to-site access for the client node.
+- **Permissions:** the setup grants the policies a real deployment would need. That includes each node's controller access (used by the pre-stop hook), metrics access for the ingress and Prometheus identities, and site-to-site access for the client node.
 - **Leftovers:** each test builds its components in its own `e2e-*` process group and deletes it afterwards. Leftovers from interrupted runs are removed at the next start.
 - **Versions:** the versions of the supporting components are pinned in [`support/environment.py`](support/environment.py).
 

@@ -1,0 +1,89 @@
+{{- with .Values.metrics.prometheus }}
+{{- $fullName := include "nifi.fullname" $ }}
+{{- $nodeAddress := printf "${1}.%s.%s:%v" $fullName $.Release.Namespace $.Values.ports.https }}
+{{- if .podMonitor.enabled }}
+{{- /*
+Scrapes each pod directly. NiFi rejects requests for a pod's IP address, and its certificate doesn't include it, so
+connect to the pod's DNS name. Prometheus verifies the certificate against that name.
+*/}}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ $fullName }}
+  labels:
+    {{- include "nifi.labels" $ | nindent 4 }}
+    {{- with .labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "nifi.selectorLabels" $ | nindent 6 }}
+  podMetricsEndpoints:
+    - port: https
+      scheme: https
+      path: /nifi-api/flow/metrics/prometheus
+      interval: {{ .interval }}
+      scrapeTimeout: {{ .scrapeTimeout }}
+      tlsConfig:
+        ca:
+          secret:
+            name: {{ include "nifi.prometheusClientSecretName" $ }}
+            key: ca.crt
+        {{- include "nifi.prometheusClientTLS" $ | nindent 8 }}
+      relabelings:
+        - sourceLabels: [ __meta_kubernetes_pod_name ]
+          targetLabel: __address__
+          replacement: {{ $nodeAddress | quote }}
+{{- end }}
+{{- if .ingressMonitor.enabled }}
+{{- if not $.Values.metrics.enabled }}
+{{- fail "metrics.prometheus.ingressMonitor requires metrics.enabled, which exposes the metrics host name it scrapes" }}
+{{- end }}
+{{- if and $.Values.metrics.ingress.requireClientCertificate (include "nifi.ingressEnabledFor" (list $ "nginx")) }}
+{{- fail "metrics.prometheus.ingressMonitor doesn't support metrics.ingress.requireClientCertificate with the nginx controller, which then sends requests to NiFi without a client certificate" }}
+{{- end }}
+---
+{{- /* Discovers the pods, but scrapes each one through its path on the metrics host name */}}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ $fullName }}-ingress
+  labels:
+    {{- include "nifi.labels" $ | nindent 4 }}
+    {{- with .labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "nifi.selectorLabels" $ | nindent 6 }}
+  podMetricsEndpoints:
+    - port: https
+      scheme: https
+      interval: {{ .interval }}
+      scrapeTimeout: {{ .scrapeTimeout }}
+      tlsConfig:
+        ca:
+          {{- if .ingressMonitor.ca }}
+          {{- toYaml .ingressMonitor.ca | nindent 10 }}
+          {{- else }}
+          secret:
+            name: {{ $fullName }}-tls
+            key: ca.crt
+          {{- end }}
+        {{- if $.Values.metrics.ingress.requireClientCertificate }}
+        {{- include "nifi.prometheusClientTLS" $ | nindent 8 }}
+        {{- end }}
+      relabelings:
+        - targetLabel: __address__
+          replacement: {{ include "nifi.metricsHostName" $ }}
+        - sourceLabels: [ __meta_kubernetes_pod_name ]
+          targetLabel: __metrics_path__
+          replacement: /${1}
+        {{- /* Every node has the same address, so identify them as a direct scrape would */}}
+        - sourceLabels: [ __meta_kubernetes_pod_name ]
+          targetLabel: instance
+          replacement: {{ $nodeAddress | quote }}
+{{- end }}
+{{- end }}

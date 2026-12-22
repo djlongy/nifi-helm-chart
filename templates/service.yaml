@@ -94,3 +94,24 @@ spec:
     statefulset.kubernetes.io/pod-name: {{ include "nifi.fullname" $ }}-{{ $i }}
     {{- include "nifi.selectorLabels" $ | nindent 4 }}
 {{- end }}
+{{- if include "nifi.metricsServicesEnabled" . }}
+{{- range $i, $e := until (int .Values.global.nifi.nodeCount) }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "nifi.fullname" $ }}-{{ $i }}-metrics
+  labels:
+    {{- include "nifi.labels" $ | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - port: {{ $.Values.ports.https }}
+      targetPort: https
+      protocol: TCP
+      name: https
+  selector:
+    statefulset.kubernetes.io/pod-name: {{ include "nifi.fullname" $ }}-{{ $i }}
+    {{- include "nifi.selectorLabels" $ | nindent 4 }}
+{{- end }}
+{{- end }}

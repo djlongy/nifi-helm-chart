@@ -97,6 +97,16 @@ class NiFi:
 
         wait_for(f"{node_count} connected NiFi nodes at {self.base_url}", connected, timeout=timeout, interval=10)
 
+    def remove_node(self, address):
+        """Remove a stopped node from the cluster, once the cluster notices that it disconnected."""
+        def removed():
+            for node in self.get("/controller/cluster")["cluster"]["nodes"]:
+                if node["address"] == address:
+                    self.delete(f"/controller/cluster/nodes/{node['nodeId']}")
+            return True
+
+        wait_for(f"node {address} to be removed", removed, timeout=300, interval=5)
+
     def root_id(self):
         return self.get("/flow/process-groups/root")["processGroupFlow"]["id"]
 
@@ -126,6 +136,16 @@ class NiFi:
             self.post("/policies", {"revision": self._new(), "component": {
                 "action": action, "resource": resource, "users": [{"id": user_id}], "userGroups": [],
             }})
+
+    def revoke(self, action, resource, identity):
+        """Remove `identity` from the policy for action/resource."""
+        user_id = self.user_id(identity)
+        policy = self.get(f"/policies/{action}{resource}")
+        self.put(f"/policies/{policy['id']}", {
+            "revision": self._revision(policy),
+            "component": {"id": policy["id"],
+                          "users": [u for u in policy["component"]["users"] if u["id"] != user_id]},
+        })
 
     def grant_root_access(self, identity):
         root = self.root_id()

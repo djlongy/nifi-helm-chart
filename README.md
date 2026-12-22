@@ -10,7 +10,7 @@ This Helm chart is designed to be an easy-to-use method of deploying a NiFi clus
 4. Mount additional volumes such as NFS directories or Kubernetes secrets.
 5. Support for NiFi [site-to-site](https://nifi.apache.org/docs/nifi-docs/html/user-guide.html#site-to-site) protocol, even when communicating with another NiFi instance external to the Kubernetes cluster. This is achieved through the use of a separate route (host name) per node.
 6. Expose NiFi using [ingress-nginx](https://github.com/kubernetes/ingress-nginx), [Traefik](https://traefik.io/traefik/), the [Gateway API](https://gateway-api.sigs.k8s.io/), or your own routing resources. See [Exposing NiFi](#exposing-nifi).
-7. Support for Prometheus monitoring and alerting via a [ServiceMonitor](https://github.com/prometheus-operator/prometheus-operator/blob/main/Documentation/user-guides/getting-started.md).
+7. Prometheus monitoring via the metrics Ingress or a [PodMonitor](https://prometheus-operator.dev/docs/developer/getting-started/). See [Monitoring with Prometheus](#monitoring-with-prometheus).
 8. Support log shipping using [filebeat](https://www.elastic.co/guide/en/beats/filebeat/current/kafka-output.html) to a Kafka broker.
 
 ## Prerequisites
@@ -27,6 +27,7 @@ This Helm chart is designed to be an easy-to-use method of deploying a NiFi clus
    2. A [Gateway API](https://gateway-api.sigs.k8s.io/) implementation that supports `BackendTLSPolicy` and, for site-to-site, `TLSRoute`
    3. [ingress-nginx](https://github.com/kubernetes/ingress-nginx), which is end-of-life
    4. Any other ingress controller, using your own routing resources
+2. [Prometheus Operator](https://prometheus-operator.dev/), to scrape metrics (see [Monitoring with Prometheus](#monitoring-with-prometheus))
 
 ## Installation
 
@@ -151,6 +152,91 @@ The chart creates no routing resources, but still configures NiFi and its certif
 ### Site-to-site authentication
 
 With `traefik`, `gateway` and pass-through `custom` routes, the remote NiFi instance authenticates to NiFi directly with its own client certificate. With `nginx`, the controller verifies the client certificate and passes its identity to NiFi in a header. Either way, grant the remote instance's certificate identity access to the relevant ports.
+
+## Monitoring with Prometheus
+
+Each node serves its own metrics at `/nifi-api/flow/metrics/prometheus`, over HTTPS and only to an authorised client. The chart can create a `PodMonitor` for either of two ways to scrape them. Both verify TLS certificates and host names, and both are off by default. You can enable both at once, but that stores every series twice.
+
+| | `podMonitor` | `ingressMonitor` |
+|---|---|---|
+| Path | Prometheus to each pod at `<pod>.<release>.<namespace>` | Prometheus to `metrics.<hostName>/<pod>` to the pod |
+| Works with | Any `ingress.controller`, or none | A controller that presents the chart's certificate to NiFi. The chart sets this up for `nginx` and `traefik`. For `gateway`, see [above](#gateway). |
+| Prometheus authenticates with | Its own client certificate | Nothing, unless `metrics.ingress.requireClientCertificate` is set |
+| NiFi sees the request as | `CN=<release>-prometheus.<namespace>` | `CN=<release>.<namespace>`, the ingress identity |
+| Who can read metrics | Holders of the client certificate | Anyone who can reach the metrics host name, unless `metrics.ingress.requireClientCertificate` is set (`traefik` only) |
+| New nodes | Scraped as soon as the pod runs | Need a `helm upgrade` with the new `global.nifi.nodeCount`, which adds the node's route |
+| Also needs | Network access from Prometheus to the pods | DNS for the metrics host name inside the cluster |
+
+Prefer `podMonitor` when Prometheus runs in the same cluster. Use `ingressMonitor` when network policy only lets Prometheus in through the ingress controller, or you already rely on the metrics Ingress. A Prometheus outside the cluster can't use a `PodMonitor`: point it at `https://metrics.<hostName>/<pod>` instead.
+
+In both cases `<release>` is the chart's full name, such as `nifi` for release `nifi` or `prod-nifi` for release `prod`.
+
+### Scraping pods directly (`podMonitor`)
+
+```yaml
+metrics:
+  prometheus:
+    labels:
+      release: kube-prometheus-stack  # Whatever your Prometheus selects. See "Discovery" below.
+    podMonitor:
+      enabled: true
+```
+
+1. cert-manager issues a client certificate from `global.tls.certificate.issuerRef` to the secret `<release>-prometheus-client`. It has its own key, and is only valid for client authentication. Don't use the `<release>-tls` secret for Prometheus: NiFi lets that identity act on behalf of any user.
+2. The certificate doesn't give Prometheus access to NiFi. Until you grant it, targets are down with `403 Forbidden`. In NiFi:
+   1. Under **Users**, add a user with the identity `CN=<release>-prometheus.<namespace>`. If you set `nifi.security.identity.mapping.*` properties, use the mapped identity.
+   2. Under **Policies**, choose **view the user interface** and add the user. NiFi needs no other policy to return metrics.
+
+NiFi stores users and policies in its persisted `users.xml` and `authorizations.xml`, so you only do this once per cluster. The chart never edits those files. On a new cluster, `metrics.prometheus.createUser: true` does the first step for you. NiFi ignores it once `users.xml` has any users, and it has no setting to seed the policy, so the second step is always manual.
+
+cert-manager renews the certificate `renewBefore` its expiry, and the Prometheus Operator passes the new one to Prometheus without a restart. The identity doesn't change, so neither does its access. To issue the certificate yourself, set `clientCertificate.create: false` and create the secret with the keys `ca.crt`, `tls.crt` and `tls.key`. NiFi must trust its issuer, and `ca.crt` must verify the certificates of the NiFi nodes.
+
+### Scraping through the ingress controller (`ingressMonitor`)
+
+```yaml
+metrics:
+  enabled: true
+  prometheus:
+    ingressMonitor:
+      enabled: true
+      ca:  # Only if the ingress controller doesn't serve the chart's `<release>-tls` certificate
+        configMap:
+          name: ingress-ca
+          key: ca.crt
+```
+
+1. Grant the ingress identity `CN=<release>.<namespace>` the **view the user interface** policy in NiFi. The chart already creates this user on a new cluster.
+2. If a Gateway, load balancer or your own route serves a different certificate for the metrics host name, set `ingressMonitor.ca` to the CA that issued it.
+3. To stop anyone else reading metrics through the ingress controller, set `metrics.ingress.requireClientCertificate: true` with `traefik`. The chart then issues the client certificate described above, and Prometheus presents it to the controller. NiFi still sees the ingress identity. `nginx` doesn't support this combination, so restrict access to the metrics host name another way, or use `podMonitor`.
+
+With `nginx`, enabling `ingressMonitor` also adds a `<release>-<n>-metrics` Service for each node, and points the metrics Ingress at it. ingress-nginx pools its connections by address, so without these Services some scrapes fail with `401 Unauthorized`.
+
+### Discovery
+
+Prometheus only loads a `PodMonitor` that its `podMonitorSelector` and `podMonitorNamespaceSelector` match. Add the labels it needs with `metrics.prometheus.labels`. The `PodMonitor` and the secrets it uses are always in NiFi's namespace: the Prometheus Operator only reads secrets from the `PodMonitor`'s own namespace, so you don't need to copy them to the namespace of Prometheus.
+
+| Distribution | What to do |
+|---|---|
+| kube-prometheus-stack | By default, it only selects monitors with the label `release: <its Helm release>`. |
+| Rancher Monitoring (RKE2, K3s) | It selects monitors in every namespace. No label is needed. |
+| OpenShift | Enable [monitoring for user-defined projects](https://docs.redhat.com/en/documentation/openshift_container_platform/latest/html/monitoring/) (`enableUserWorkload: true` in the `cluster-monitoring-config` ConfigMap). It selects monitors in every namespace that isn't labelled `openshift.io/cluster-monitoring: "true"`. No label is needed. |
+
+On OpenShift, don't use the platform Prometheus (`openshift-monitoring/k8s`). It only selects namespaces labelled `openshift.io/cluster-monitoring: "true"`, and Red Hat doesn't support adding that label or your own monitors to such namespaces. The label also hides the namespace from user workload monitoring.
+
+### Troubleshooting
+
+Look up the target's error under **Status > Target health** in Prometheus, or **Observe > Targets** in the OpenShift console.
+
+| Symptom | Cause |
+|---|---|
+| No target | Prometheus doesn't select the `PodMonitor` (see [Discovery](#discovery)), or the operator rejected it because a secret is missing. Check the operator's log and `kubectl get certificate`. |
+| `no such host` | `podMonitor`: Prometheus must use cluster DNS. `ingressMonitor`: the metrics host name must resolve inside the cluster. |
+| `context deadline exceeded` | A network policy blocks Prometheus from the pods on `ports.https`, or the flow is large and needs a longer `scrapeTimeout`. |
+| `x509: certificate signed by unknown authority` | `ca.crt` in the client certificate's secret didn't issue the node certificates, or `ingressMonitor.ca` isn't the CA of the certificate served for the metrics host name. |
+| `remote error: tls: ...` | The server rejected the client certificate. It must come from an issuer that NiFi trusts. |
+| `401 Unauthorized` | NiFi received no client certificate. For `ingressMonitor`, the ingress controller isn't presenting one. |
+| `403 Forbidden` | The identity lacks the **view the user interface** policy. NiFi logs the identity it saw in `logs/nifi-user.log`. |
+| `404 Not Found` (`ingressMonitor`) | The node has no route. Set `global.nifi.nodeCount` with `helm upgrade` instead of `kubectl scale`. If you just moved the metrics host name to another ingress controller, restart Prometheus: it keeps its connections to the old one open. |
 
 ## Upgrades
 
